@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"net/url"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -148,6 +149,13 @@ func (r *runner) cycle(ctx context.Context, cfg *HostConfig) {
 	if up && cfg.URL != "" && (r.pendingSnap() || !prev || cfg.Mode == "always") {
 		r.deliver(ctx, cfg)
 	}
+
+	// Світло зникло (grace завершився, реально хост DOWN) — не чекаємо
+	// до наступного циклу: одразу підключаємося до forced-off endpoint,
+	// щоб сервер перейшов у стан offline не дожидаючись next burst'ів.
+	if !up && prev && cfg.URL != "" {
+		r.deliverOff(ctx, cfg)
+	}
 }
 
 func (r *runner) pendingSnap() bool {
@@ -239,11 +247,32 @@ func (r *runner) errOnce(err error) {
 	r.mu.Unlock()
 }
 
+// offNotifyURL — перетворює channelPing?channel_key=... -> channelPingOff?channel_key=...
+func offNotifyURL(cfg *HostConfig) string {
+	if cfg.URL == "" {
+		return ""
+	}
+	return strings.Replace(cfg.URL, "/channelPing", "/channelPingOff", 1)
+}
+
 func (r *runner) deliver(ctx context.Context, cfg *HostConfig) {
+	r.deliverTo(ctx, cfg, cfg.URL, "notify delivered")
+}
+
+// deliverOff — forced-off endpoint: /channelPing -> /channelPingOff.
+// Викликається при констатації "світло зникло" у клієнті.
+func (r *runner) deliverOff(ctx context.Context, cfg *HostConfig) {
+	if cfg.URL == "" {
+		return
+	}
+	r.deliverTo(ctx, cfg, offNotifyURL(cfg), "forced off")
+}
+
+func (r *runner) deliverTo(ctx context.Context, cfg *HostConfig, notifyURL, op string) {
 	sctx, cancel := context.WithTimeout(ctx, time.Duration(cfg.HTTPTimeoutSeconds)*time.Second)
 	defer cancel()
 
-	code, err := sendNotify(sctx, r.man.getHTTPClient(), cfg.URL)
+	code, err := sendNotify(sctx, r.man.getHTTPClient(), notifyURL)
 	if err != nil {
 		if ctx.Err() != nil {
 			return // зупинка процесу — не логуємо як помилку
@@ -259,14 +288,14 @@ func (r *runner) deliver(ctx context.Context, cfg *HostConfig) {
 		}
 		r.mu.Unlock()
 		if firstTime {
-			r.log.Warnf("host %q: notify failed: %v (will retry next cycle)", r.name, err)
+			r.log.Warnf("host %q: %s failed: %v (will retry next cycle)", r.name, op, err)
 		} else {
-			r.log.Warnf("host %q: notify failed again: %v", r.name, err)
+			r.log.Warnf("host %q: %s failed again: %v", r.name, op, err)
 		}
 		return
 	}
 	dst := ""
-	if u, perr := url.Parse(cfg.URL); perr == nil {
+	if u, perr := url.Parse(notifyURL); perr == nil {
 		dst = u.Host
 	}
 	r.mu.Lock()
@@ -276,7 +305,7 @@ func (r *runner) deliver(ctx context.Context, cfg *HostConfig) {
 	r.lastNotifyAt = time.Now()
 	r.lastNotifyCode = code
 	r.mu.Unlock()
-	r.log.Infof("host %q: notify delivered (HTTP %d) -> %s", r.name, code, dst)
+	r.log.Infof("host %q: %s (HTTP %d) -> %s", r.name, op, code, dst)
 }
 
 // HostState — знімок стану хоста для веб-сторінки.
